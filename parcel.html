@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>필지 조회</title>
+<style>
+:root{--bg:#f6f7f5;--fg:#1c2521;--sub:#5d6a64;--line:#cfd6d1;--card:#fff;--ac:#17624a;--err:#a32c1c}
+@media (prefers-color-scheme:dark){:root{--bg:#141917;--fg:#e8edea;--sub:#a0ada6;--line:#36403b;--card:#1d2421;--ac:#6cc7a4;--err:#ff9d8c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,"Noto Sans KR",sans-serif}
+main{max-width:640px;margin:auto;padding:24px 16px 64px}
+h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:32px 0 8px}
+p{margin:4px 0}.sub{color:var(--sub);font-size:14px}
+label{display:block;font-weight:600;margin:16px 0 4px}
+input,textarea{width:100%;font:inherit;padding:11px 12px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
+textarea{height:180px;font:13px/1.5 ui-monospace,monospace}
+button{font:inherit;font-weight:600;padding:11px 18px;border:1px solid var(--ac);border-radius:6px;background:var(--ac);color:var(--bg);margin-top:16px;cursor:pointer}
+button.pick{display:block;width:100%;text-align:left;background:var(--card);color:var(--fg);border-color:var(--line);margin-top:8px;font-weight:400}
+button:disabled{opacity:.5}:focus-visible{outline:3px solid var(--ac);outline-offset:2px}
+#msg{margin-top:16px;white-space:pre-line}#msg.err{color:var(--err)}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;vertical-align:top;padding:8px 4px;border-bottom:1px solid var(--line)}th{width:34%;font-weight:600}
+svg{width:100%;height:auto;max-height:420px;background:var(--card);border:1px solid var(--line);border-radius:6px}
+polygon{fill:var(--ac);fill-opacity:.15;stroke:var(--ac)}svg text{fill:var(--fg)}
+</style>
+</head>
+<body>
+<main>
+<h1>필지 조회</h1>
+<p class="sub">브이월드에서 대지 경계, 면적, 용도지역을 가져와 법규검토용 자료로 만듭니다.</p>
+<form id="f">
+<label for="key">브이월드 인증키</label>
+<input id="key" type="password" autocomplete="off" required>
+<p class="sub">저장하지 않습니다. 브이월드에만 전송되며 페이지를 닫으면 사라집니다.</p>
+<label for="q">지번 주소</label>
+<input id="q" value="서울 영등포구 양평동2가 41-2" required>
+<button id="go">조회</button>
+</form>
+<div id="msg" role="status"></div>
+<div id="picks"></div>
+<section id="out" hidden>
+<h2 id="addr"></h2>
+<table><tbody id="tb"></tbody></table>
+<h2>대지 모양</h2>
+<div id="map"></div>
+<p class="sub">위쪽이 북쪽입니다. 번호는 경계선 번호입니다. 연속지적도 기준이라 실제 측량과 다를 수 있습니다.</p>
+<h2>Claude에 보낼 자료</h2>
+<p class="sub">복사해서 채팅에 붙여넣으세요. 인증키는 들어 있지 않습니다. 도로와 맞닿은 경계선 번호와 도로 폭도 함께 적어 주세요.</p>
+<textarea id="json" readonly aria-label="법규검토 자료"></textarea>
+<button id="copy" type="button">복사</button>
+</section>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), API="https://api.vworld.kr/";
+const ZONES=["제1종전용주거지역","제2종전용주거지역","제1종일반주거지역","제2종일반주거지역","제3종일반주거지역","준주거지역","중심상업지역","일반상업지역","근린상업지역","유통상업지역","전용공업지역","일반공업지역","준공업지역","보전녹지지역","생산녹지지역","자연녹지지역","보전관리지역","생산관리지역","계획관리지역","농림지역","자연환경보전지역"];
+let seq=0;
+// 브이월드는 CORS를 열어 두지 않으므로 공식 callback(JSONP) 방식을 쓴다
+function call(path,params){
+  return new Promise((ok,no)=>{
+    const cb="vw"+Date.now()+"_"+(seq++), s=document.createElement("script");
+    const end=(f,v)=>{clearTimeout(t);s.remove();window[cb]=()=>{};f(v)};
+    const t=setTimeout(()=>end(no,new Error("응답 시간이 초과됐습니다. 잠시 후 다시 시도하세요.")),20000);
+    window[cb]=d=>end(ok,d);
+    s.onerror=()=>end(no,new Error("브이월드에 연결하지 못했습니다. 국내 통신망인지, VPN이 꺼져 있는지 확인하세요."));
+    s.onload=()=>setTimeout(()=>end(no,new Error("브이월드 응답을 읽지 못했습니다. 인증키와 등록 URL을 확인하세요.")),300);
+    s.src=API+path+"?"+new URLSearchParams({...params,key:$("key").value.trim(),domain:location.hostname||"hevea63.github.io",format:"json",callback:cb});
+    document.head.append(s);
+  });
+}
+async function req(path,p){
+  const r=(await call(path,p)).response||{};
+  if(r.status==="NOT_FOUND")return null;
+  if(r.status!=="OK")throw new Error("브이월드 오류: "+(r.error?`${r.error.code||""} ${r.error.text||""}`:"알 수 없는 응답"));
+  return r.result;
+}
+async function ned(op,pnu){
+  const d=await call("ned/data/"+op,{pnu,numOfRows:200,pageNo:1});
+  const box=Object.values(d||{}).find(v=>v&&typeof v==="object")||{};
+  if(box.field)return [].concat(box.field);
+  if(box.resultCode&&!/^(0+|OK)$/.test(box.resultCode))throw new Error(`${box.resultCode} ${box.resultMsg||""}`);
+  return [];
+}
+function say(t,err){$("msg").textContent=t;$("msg").className=err?"err":""}
+$("f").onsubmit=async e=>{
+  e.preventDefault();$("out").hidden=true;$("picks").replaceChildren();$("go").disabled=true;say("주소를 찾는 중입니다.");
+  try{
+    const r=await req("req/search",{service:"search",request:"search",version:"2.0",type:"address",category:"parcel",query:$("q").value.trim(),size:10});
+    const items=(r&&r.items)||[];
+    if(!items.length)say("찾은 지번이 없습니다. '서울 영등포구 양평동2가 41-2'처럼 구와 동까지 적어 주세요.",true);
+    else if(items.length===1)await load(items[0]);
+    else{
+      say("맞는 지번을 고르세요.");
+      for(const it of items){const b=document.createElement("button");b.className="pick";b.textContent=name(it);
+        b.onclick=()=>{$("picks").replaceChildren();load(it).catch(x=>say(x.message,true))};$("picks").append(b)}
+    }
+  }catch(x){say(x.message,true)}finally{$("go").disabled=false}
+};
+const name=it=>(it.address&&(it.address.parcel||it.address.road))||it.title||it.id;
+const area=p=>Math.abs(p.reduce((s,a,i)=>{const b=p[(i+1)%p.length];return s+a[0]*b[1]-b[0]*a[1]},0)/2);
+const len=(a,b)=>Math.hypot(b[0]-a[0],b[1]-a[1]);
+async function load(it){
+  say("필지 정보를 가져오는 중입니다.");
+  const pnu=String(it.id), warn=[];
+  if(!/^\d{19}$/.test(pnu))throw new Error("필지 고유번호를 받지 못했습니다. 지번 주소로 다시 검색하세요.");
+  const soft=(p,n)=>p.catch(x=>{warn.push(`${n} 조회 실패: ${x.message}`);return null});
+  const [g,use,ch]=await Promise.all([
+    soft(req("req/data",{service:"data",version:"2.0",request:"GetFeature",data:"LP_PA_CBND_BUBUN",attrFilter:"pnu:=:"+pnu,crs:"EPSG:5186",geometry:"true",attribute:"true",size:10}),"경계"),
+    soft(ned("getLandUseAttr",pnu),"용도지역"),soft(ned("getLandCharacteristics",pnu),"토지특성")]);
+  const geo=g&&g.featureCollection&&g.featureCollection.features&&g.featureCollection.features[0]&&g.featureCollection.features[0].geometry;
+  let ring=null,holes=0,parts=0;
+  if(geo){const ps=geo.type==="Polygon"?[geo.coordinates]:geo.coordinates;parts=ps.length;
+    const main=[...ps].sort((a,b)=>area(b[0])-area(a[0]))[0];holes=main.length-1;ring=main[0].map(c=>[+c[0],+c[1]]);
+    if(len(ring[0],ring[ring.length-1])<.001)ring.pop();
+    const x=Math.min(...ring.map(c=>c[0])),y=Math.min(...ring.map(c=>c[1]));
+    ring=ring.map(c=>[+(c[0]-x).toFixed(2),+(c[1]-y).toFixed(2)]);
+    ring=ring.filter((c,i)=>len(c,ring[(i+1)%ring.length])>.005);
+    if(ring.reduce((s,a,i)=>{const b=ring[(i+1)%ring.length];return s+a[0]*b[1]-b[0]*a[1]},0)<0)ring.reverse();
+  }else warn.push("경계 좌표가 없습니다");
+  if(parts>1||holes)warn.push(`경계가 ${parts}개, 내부 구멍이 ${holes}개입니다. 가장 큰 외곽만 표시합니다`);
+  const c=(ch||[]).sort((a,b)=>(+b.stdrYear||0)-(+a.stdrYear||0))[0]||{};
+  const uses=[...new Set((use||[]).map(u=>u.prposAreaDstrcCodeNm&&u.prposAreaDstrcCodeNm+(u.cnflcAtNm&&u.cnflcAtNm!=="포함"?`(${u.cnflcAtNm})`:"")).filter(Boolean))];
+  const inside=(use||[]).filter(u=>!/접함/.test(u.cnflcAtNm||"")).map(u=>u.prposAreaDstrcCodeNm);
+  let zones=ZONES.filter(z=>inside.includes(z));
+  if(!zones.length)zones=ZONES.filter(z=>[c.prposArea1Nm,c.prposArea2Nm].includes(z));
+  if(zones.length!==1)warn.push(zones.length?"용도지역이 둘 이상입니다. 면적별 확인이 필요합니다":"용도지역을 확인하지 못했습니다");
+  const d={source:"브이월드",fetched:new Date().toISOString().slice(0,10),address:name(it),pnu,zone:zones.length===1?zones[0]:zones,
+    land_use:uses,registered_area:+c.lndpclAr||null,land_category:c.lndcgrCodeNm||null,road_side:c.roadSideCodeNm||null,shape:c.tpgrphFrmCodeNm||null,
+    price_per_m2:+c.pblntfPclnd||null,price_year:c.stdrYear||null,boundary:ring,boundary_area:ring&&+area(ring).toFixed(2),
+    edge_lengths:ring&&ring.map((a,i)=>+len(a,ring[(i+1)%ring.length]).toFixed(2)),north_deg:0,warnings:warn};
+  show(d);say(warn.length?"확인할 점\n"+warn.join("\n"):"조회했습니다.",warn.length>0);
+}
+function show(d){
+  $("addr").textContent=d.address;
+  const n=v=>v==null?"-":v.toLocaleString("ko-KR");
+  $("tb").replaceChildren(...[["용도지역",[].concat(d.zone).join(", ")||"-"],["지역·지구 전체",d.land_use.join(", ")||"-"],["대장 면적",n(d.registered_area)+"㎡"],["경계 계산 면적",n(d.boundary_area)+"㎡"],
+    ["지목",d.land_category||"-"],["도로 접면",d.road_side||"-"],["공시지가",d.price_per_m2?`${n(d.price_per_m2)}원/㎡ (${d.price_year})`:"-"],["필지 고유번호",d.pnu]].map(([k,v])=>{
+      const r=document.createElement("tr"),h=document.createElement("th"),t=document.createElement("td");h.scope="row";h.textContent=k;t.textContent=v;r.append(h,t);return r}));
+  $("map").replaceChildren();
+  if(d.boundary){
+    const p=d.boundary,W=Math.max(...p.map(c=>c[0])),H=Math.max(...p.map(c=>c[1])),m=Math.max(W,H)*.12,f=Math.max(W,H)*.04,N="http://www.w3.org/2000/svg";
+    const el=(t,a,x)=>{const e=document.createElementNS(N,t);for(const k in a)e.setAttribute(k,a[k]);if(x)e.textContent=x;return e};
+    const s=el("svg",{viewBox:`${-m} ${-m} ${W+2*m} ${H+2*m}`,role:"img","aria-label":"대지 경계 그림"});
+    s.append(el("polygon",{points:p.map(c=>c[0]+","+(H-c[1])).join(" "),"stroke-width":f/8}));
+    p.forEach((a,i)=>{const b=p[(i+1)%p.length],L=len(a,b);if(L<f*1.5)return;
+      const x=(a[0]+b[0])/2+(b[1]-a[1])/L*f*1.3,y=H-((a[1]+b[1])/2-(b[0]-a[0])/L*f*1.3);
+      s.append(el("text",{x,y,"font-size":f,"text-anchor":"middle","dominant-baseline":"middle"},`${i+1}: ${L.toFixed(1)}m`))});
+    $("map").append(s);
+  }
+  $("json").value=JSON.stringify(d);$("out").hidden=false;
+}
+$("copy").onclick=async()=>{try{await navigator.clipboard.writeText($("json").value)}catch{$("json").select();document.execCommand("copy")}
+  $("copy").textContent="복사했습니다";setTimeout(()=>$("copy").textContent="복사",2000)};
+</script>
+</body>
+</html>
